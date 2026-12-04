@@ -49,6 +49,7 @@ vlc_va_t *vlc_va_New(vlc_object_t *obj, struct vlc_va_cfg *cfg)
     struct vlc_va_t *va = vlc_object_create(obj, sizeof (*va));
     if (unlikely(va == NULL))
         return NULL;
+    va->dec = cfg->dec;
 
     module_t **mods;
     ssize_t total = vlc_module_match("hw decoder", NULL, false, &mods, NULL);

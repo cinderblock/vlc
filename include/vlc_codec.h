@@ -43,6 +43,13 @@
 
 typedef struct decoder_cc_desc_t decoder_cc_desc_t;
 
+enum decoder_output_state
+{
+    DECODER_OUTPUT_STARVED,  /* Output is active and has no queued pictures */
+    DECODER_OUTPUT_HOLDING,  /* Output is paused, waiting for sync, or still has queued pictures */
+    DECODER_OUTPUT_ABORTING, /* Decoder is flushing or aborting */
+};
+
 struct decoder_owner_callbacks
 {
     union
@@ -66,6 +73,9 @@ struct decoder_owner_callbacks
             /* Display rate
              * cf. decoder_GetDisplayRate */
             float       (*get_display_rate)( decoder_t * );
+            /* Output queue/pause state
+             * cf. decoder_GetOutputState */
+            enum decoder_output_state (*get_output_state)( decoder_t * );
         } video;
         struct
         {
@@ -579,6 +589,22 @@ static inline float decoder_GetDisplayRate( decoder_t *dec )
         return 1.f;
 
     return dec->cbs->video.get_display_rate( dec );
+}
+
+/**
+ * This function returns whether the video output is actively consuming
+ * pictures, holding them (paused, waiting, or non-empty queue), or aborting.
+ * Can be called from any decoder thread.
+ */
+VLC_USED
+static inline enum decoder_output_state decoder_GetOutputState( decoder_t *dec )
+{
+    vlc_assert( dec->fmt_in->i_cat == VIDEO_ES && dec->cbs != NULL );
+
+    if( !dec->cbs->video.get_output_state )
+        return DECODER_OUTPUT_STARVED;
+
+    return dec->cbs->video.get_output_state( dec );
 }
 
 /** @} */

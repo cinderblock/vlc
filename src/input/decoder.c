@@ -1152,6 +1152,26 @@ static float ModuleThread_GetDisplayRate( decoder_t *p_dec )
     return rate;
 }
 
+static enum decoder_output_state ModuleThread_GetOutputState( decoder_t *p_dec )
+{
+    vlc_input_decoder_t *p_owner = dec_get_owner( p_dec );
+
+    vlc_fifo_Lock(p_owner->p_fifo);
+    enum decoder_output_state state;
+    if( p_owner->flushing || p_owner->aborting )
+        state = DECODER_OUTPUT_ABORTING;
+    else if( p_owner->b_waiting
+          || (p_owner->paused && p_owner->frames_countdown == 0)
+          || !p_owner->video.started
+          || (p_owner->video.vout != NULL && !vout_IsEmpty(p_owner->video.vout)) )
+        state = DECODER_OUTPUT_HOLDING;
+    else
+        state = DECODER_OUTPUT_STARVED;
+    vlc_fifo_Unlock(p_owner->p_fifo);
+
+    return state;
+}
+
 /*****************************************************************************
  * Public functions
  *****************************************************************************/
@@ -2135,6 +2155,7 @@ static const struct decoder_owner_callbacks dec_video_cbs =
         .queue_cc = ModuleThread_QueueCc,
         .get_display_date = ModuleThread_GetDisplayDate,
         .get_display_rate = ModuleThread_GetDisplayRate,
+        .get_output_state = ModuleThread_GetOutputState,
     },
     .get_attachments = InputThread_GetInputAttachments,
 };

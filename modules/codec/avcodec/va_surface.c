@@ -139,17 +139,47 @@ vlc_va_surface_t *va_pool_Get(va_pool_t *va_pool)
     if (unlikely(va_pool->surface_count == 0))
         return NULL;
 
-    /* Never wait forever: libavcodec can request more surfaces than it
-     * declared (e.g. HEVC generate_missing_ref after frames were skipped,
-     * multiplied by frame threads). If the pool is exhausted, nobody will
-     * release a surface and the decoder (and the input thread joining it)
-     * would deadlock. Failing the allocation only drops that frame. */
-    if (vlc_sem_timedwait(&va_pool->available_surfaces,
-                          vlc_tick_now() + VLC_TICK_FROM_SEC(1)))
+    /* Never wait forever on a genuine pool exhaustion: libavcodec can request
+     * more surfaces than it declared (e.g. HEVC generate_missing_ref after
+     * frames were skipped, multiplied by frame threads). If the pool is
+     * exhausted while the video output has no queued pictures left to release,
+     * nobody will ever free a surface and the decoder (and the input thread
+     * joining it) would deadlock.
+     *
+     * However, while paused, waiting for sync, or while the video output still
+     * holds queued pictures, the pool being full is normal backpressure and we
+     * must keep waiting so we don't drop frames on pause/resume. */
+    vlc_tick_t starved_since = VLC_TICK_INVALID;
+    for (;;)
     {
-        msg_Warn(va_pool->va, "no free surface after 1s (%zu surfaces), "
-                 "dropping frame", va_pool->surface_count);
-        return NULL;
+        vlc_tick_t now = vlc_tick_now();
+        if (vlc_sem_timedwait(&va_pool->available_surfaces,
+                              now + VLC_TICK_FROM_MS(100)) == 0)
+            break;
+
+        enum decoder_output_state state =
+            va_pool->va->dec != NULL
+            ? decoder_GetOutputState(va_pool->va->dec)
+            : DECODER_OUTPUT_STARVED;
+
+        if (state == DECODER_OUTPUT_ABORTING)
+            return NULL;
+
+        if (state == DECODER_OUTPUT_HOLDING)
+        {
+            starved_since = VLC_TICK_INVALID;
+            continue;
+        }
+
+        now = vlc_tick_now();
+        if (starved_since == VLC_TICK_INVALID)
+            starved_since = now;
+        else if (now - starved_since >= VLC_TICK_FROM_SEC(1))
+        {
+            msg_Warn(va_pool->va, "no free surface after 1s (%zu surfaces), "
+                     "dropping frame", va_pool->surface_count);
+            return NULL;
+        }
     }
     surface = GetSurface(va_pool);
     assert(surface != NULL);

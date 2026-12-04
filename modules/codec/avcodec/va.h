@@ -89,6 +89,9 @@ struct vlc_va_cfg
      * 0 by default, set if from the module
      */
     unsigned extra_pictures;
+
+    /** Owning decoder, for querying output pause/flush state while waiting */
+    decoder_t *dec;
 };
 
 struct vlc_va_operations {
@@ -101,6 +104,7 @@ struct vlc_va_t {
 
     void *sys;
     const struct vlc_va_operations *ops;
+    decoder_t *dec;
 };
 
 typedef int (*vlc_va_open)(vlc_va_t *, struct vlc_va_cfg *cfg);

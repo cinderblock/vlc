@@ -133,6 +133,7 @@ typedef struct
     int level;
     vlc_video_context *vctx_out;
     bool use_hwframes;
+    atomic_uint va_alloc_failed;
 
     // decoder output seen by lavc, regardless of texture padding
     unsigned decoder_width;
@@ -693,6 +694,7 @@ static int InitVideoDecCommon( decoder_t *p_dec )
     p_sys->b_from_preroll = false;
     p_sys->i_last_output_frame = -1;
     p_sys->framedrop = FRAMEDROP_NONE;
+    atomic_init(&p_sys->va_alloc_failed, 0);
 
     /* Set output properties */
     if (GetVlcChroma( &p_dec->fmt_out.video, p_context->pix_fmt ) == VLC_SUCCESS)
@@ -787,6 +789,7 @@ static int ffmpeg_OpenVa(decoder_t *p_dec, AVCodecContext *p_context,
         .vctx_out = NULL,
         .use_hwframes = false,
         .extra_pictures = 0,
+        .dec = p_dec,
     };
     vlc_va_t *va = vlc_va_New(VLC_OBJECT(p_dec), &cfg);
 
@@ -1008,6 +1011,7 @@ static void Flush( decoder_t *p_dec )
 
     p_sys->i_late_frames = 0;
     p_sys->framedrop = FRAMEDROP_NONE;
+    atomic_store_explicit(&p_sys->va_alloc_failed, 0, memory_order_relaxed);
     cc_Flush( &p_sys->cc );
 
     /* do not flush buffers if codec hasn't been opened (theora/vorbis/VC1) */
@@ -1367,6 +1371,20 @@ static int DecodeSidedata( decoder_t *p_dec, const AVFrame *frame, picture_t *p_
     return 0;
 }
 
+static bool ConsumeVaAllocFailure( decoder_sys_t *p_sys )
+{
+    unsigned count = atomic_load_explicit(&p_sys->va_alloc_failed,
+                                          memory_order_relaxed);
+    while( count > 0 )
+    {
+        if( atomic_compare_exchange_weak_explicit(
+                &p_sys->va_alloc_failed, &count, count - 1,
+                memory_order_relaxed, memory_order_relaxed) )
+            return true;
+    }
+    return false;
+}
+
 /*****************************************************************************
  * DecodeBlock: Called to decode one or more frames
  *              drains if pp_block == NULL
@@ -1511,7 +1529,9 @@ static int DecodeBlock( decoder_t *p_dec, block_t **pp_block )
             int ret = avcodec_send_packet(p_context, pkt);
             if( ret != 0 && ret != AVERROR(EAGAIN) )
             {
-                if (ret == AVERROR(ENOMEM) || ret == AVERROR(EINVAL))
+                if (ret == AVERROR(ENOMEM) && ConsumeVaAllocFailure(p_sys))
+                    msg_Warn(p_dec, "avcodec_send_packet failed after VA surface allocation failure, dropping frame");
+                else if (ret == AVERROR(ENOMEM) || ret == AVERROR(EINVAL))
                 {
                     msg_Err(p_dec, "avcodec_send_packet critical error");
                     b_error = true;
@@ -1540,7 +1560,9 @@ static int DecodeBlock( decoder_t *p_dec, block_t **pp_block )
         int ret = avcodec_receive_frame(p_context, frame);
         if( ret != 0 && ret != AVERROR(EAGAIN) )
         {
-            if (ret == AVERROR(ENOMEM) || ret == AVERROR(EINVAL))
+            if (ret == AVERROR(ENOMEM) && ConsumeVaAllocFailure(p_sys))
+                msg_Warn(p_dec, "avcodec_receive_frame failed after VA surface allocation failure, dropping frame");
+            else if (ret == AVERROR(ENOMEM) || ret == AVERROR(EINVAL))
             {
                 msg_Err(p_dec, "avcodec_receive_frame critical error");
                 b_error = true;
@@ -1886,6 +1908,7 @@ static int lavc_va_GetFrame(struct AVCodecContext *ctx, AVFrame *frame, int flag
     if (vlc_va_Get(va, pic, ctx, frame))
     {
         msg_Err(dec, "hardware acceleration picture allocation failed");
+        atomic_fetch_add_explicit(&p_sys->va_alloc_failed, 1, memory_order_relaxed);
         picture_Release(pic);
         return -1;
     }
