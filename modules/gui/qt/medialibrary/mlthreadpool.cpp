@@ -128,6 +128,11 @@ void ThreadRunner::processQueueLocked(const QString& queueName)
                 delete task;
         },
         [this, queueName](quint64, const Ctx&){
+             // processQueueLocked() modifies m_taskId, m_runningTasks and
+             // m_objectTasks, which are guarded by m_lock. runOnThreadDone()
+             // releases m_lock before running this callback, so take it again,
+             // in the same order as runOnThread() -> start().
+             QMutexLocker locker(&m_lock);
              QMutexLocker lock(&m_serialTaskLock);
              processQueueLocked(queueName);
         });
