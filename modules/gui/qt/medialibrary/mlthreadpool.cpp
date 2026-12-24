@@ -123,8 +123,11 @@ void ThreadRunner::processQueueLocked(const QString& queueName)
             {
                 return;
             }
+            // once run() has emitted done(), the task may be deleted at any time
+            // by the thread runner's thread, unless it is auto-deleted
+            const bool autoDelete = task->autoDelete();
             task->run();
-            if (task->autoDelete())
+            if (autoDelete)
                 delete task;
         },
         [this, queueName](quint64, const Ctx&){
