@@ -1160,8 +1160,14 @@ static enum decoder_output_state ModuleThread_GetOutputState( decoder_t *p_dec )
     enum decoder_output_state state;
     if( p_owner->flushing || p_owner->aborting )
         state = DECODER_OUTPUT_ABORTING;
+    else if( p_owner->paused && p_owner->frames_countdown == 0 )
+        state = DECODER_OUTPUT_HOLDING;
+    else if( p_owner->b_waiting && !p_owner->b_has_data )
+        /* The input is blocked in vlc_input_decoder_Wait() until this decoder
+         * outputs data, and the output won't release its pictures until then:
+         * waiting for them would deadlock. */
+        state = DECODER_OUTPUT_STARVED;
     else if( p_owner->b_waiting
-          || (p_owner->paused && p_owner->frames_countdown == 0)
           || !p_owner->video.started
           || (p_owner->video.vout != NULL && !vout_IsEmpty(p_owner->video.vout)) )
         state = DECODER_OUTPUT_HOLDING;
