@@ -133,7 +133,11 @@ typedef struct
     int level;
     vlc_video_context *vctx_out;
     bool use_hwframes;
-    atomic_uint va_alloc_failed;
+    /* Set by the libavcodec threads on failure, until the codec is flushed */
+    atomic_bool va_alloc_failed;
+    /* Packets that can still be skipped while looking for a keyframe, after a
+     * VA surface allocation failure */
+    unsigned va_skip_to_key;
 
     // decoder output seen by lavc, regardless of texture padding
     unsigned decoder_width;
@@ -694,7 +698,8 @@ static int InitVideoDecCommon( decoder_t *p_dec )
     p_sys->b_from_preroll = false;
     p_sys->i_last_output_frame = -1;
     p_sys->framedrop = FRAMEDROP_NONE;
-    atomic_init(&p_sys->va_alloc_failed, 0);
+    atomic_init(&p_sys->va_alloc_failed, false);
+    p_sys->va_skip_to_key = 0;
 
     /* Set output properties */
     if (GetVlcChroma( &p_dec->fmt_out.video, p_context->pix_fmt ) == VLC_SUCCESS)
@@ -1011,12 +1016,14 @@ static void Flush( decoder_t *p_dec )
 
     p_sys->i_late_frames = 0;
     p_sys->framedrop = FRAMEDROP_NONE;
-    atomic_store_explicit(&p_sys->va_alloc_failed, 0, memory_order_relaxed);
+    p_sys->va_skip_to_key = 0;
     cc_Flush( &p_sys->cc );
 
     /* do not flush buffers if codec hasn't been opened (theora/vorbis/VC1) */
     if( avcodec_is_open( p_context ) )
         avcodec_flush_buffers( p_context );
+    /* The libavcodec threads are idle now */
+    atomic_store_explicit(&p_sys->va_alloc_failed, false, memory_order_relaxed);
 
     date_Set(&p_sys->pts, VLC_TICK_INVALID); /* To make sure we recover properly */
 }
@@ -1371,18 +1378,23 @@ static int DecodeSidedata( decoder_t *p_dec, const AVFrame *frame, picture_t *p_
     return 0;
 }
 
-static bool ConsumeVaAllocFailure( decoder_sys_t *p_sys )
+static bool HasVaAllocFailed( decoder_sys_t *p_sys )
 {
-    unsigned count = atomic_load_explicit(&p_sys->va_alloc_failed,
-                                          memory_order_relaxed);
-    while( count > 0 )
-    {
-        if( atomic_compare_exchange_weak_explicit(
-                &p_sys->va_alloc_failed, &count, count - 1,
-                memory_order_relaxed, memory_order_relaxed) )
-            return true;
-    }
-    return false;
+    return atomic_load_explicit(&p_sys->va_alloc_failed, memory_order_relaxed);
+}
+
+/* Each libavcodec frame thread keeps the references it generated in place of
+ * missing ones, so dropping a single frame doesn't free enough surfaces and the
+ * next frames would fail as well. Release them all, and restart from a keyframe
+ * since the next frames would generate all their references again. Streams
+ * using intra refresh have no keyframes, so don't look for one forever. */
+#define VA_SKIP_TO_KEY_MAX 500
+static void RecoverVaAllocFailure( decoder_sys_t *p_sys )
+{
+    avcodec_flush_buffers( p_sys->p_context );
+    atomic_store_explicit(&p_sys->va_alloc_failed, false, memory_order_relaxed);
+    if( p_sys->p_context->codec_id == AV_CODEC_ID_HEVC )
+        p_sys->va_skip_to_key = VA_SKIP_TO_KEY_MAX;
 }
 
 /*****************************************************************************
@@ -1416,6 +1428,26 @@ static int DecodeBlock( decoder_t *p_dec, block_t **pp_block )
         if( p_block )
             block_Release( p_block );
         return VLCDEC_SUCCESS;
+    }
+
+    /* libavcodec only reports a failure once it collects the frame from its
+     * thread, and not always with the same error */
+    if( HasVaAllocFailed( p_sys ) )
+    {
+        msg_Warn( p_dec, "VA surface allocation failure, flushing" );
+        RecoverVaAllocFailure( p_sys );
+    }
+
+    if( p_block && p_sys->va_skip_to_key > 0 )
+    {
+        if( p_block->i_flags & BLOCK_FLAG_TYPE_I )
+            p_sys->va_skip_to_key = 0;
+        else
+        {
+            p_sys->va_skip_to_key--;
+            block_Release( p_block );
+            return VLCDEC_SUCCESS;
+        }
     }
 
     /* Defaults that if we aren't in prerolling, we want output picture
@@ -1529,8 +1561,11 @@ static int DecodeBlock( decoder_t *p_dec, block_t **pp_block )
             int ret = avcodec_send_packet(p_context, pkt);
             if( ret != 0 && ret != AVERROR(EAGAIN) )
             {
-                if (ret == AVERROR(ENOMEM) && ConsumeVaAllocFailure(p_sys))
-                    msg_Warn(p_dec, "avcodec_send_packet failed after VA surface allocation failure, dropping frame");
+                if (ret == AVERROR(ENOMEM) && HasVaAllocFailed(p_sys))
+                {
+                    msg_Warn(p_dec, "avcodec_send_packet failed after VA surface allocation failure, flushing");
+                    RecoverVaAllocFailure(p_sys);
+                }
                 else if (ret == AVERROR(ENOMEM) || ret == AVERROR(EINVAL))
                 {
                     msg_Err(p_dec, "avcodec_send_packet critical error");
@@ -1560,8 +1595,11 @@ static int DecodeBlock( decoder_t *p_dec, block_t **pp_block )
         int ret = avcodec_receive_frame(p_context, frame);
         if( ret != 0 && ret != AVERROR(EAGAIN) )
         {
-            if (ret == AVERROR(ENOMEM) && ConsumeVaAllocFailure(p_sys))
-                msg_Warn(p_dec, "avcodec_receive_frame failed after VA surface allocation failure, dropping frame");
+            if (ret == AVERROR(ENOMEM) && HasVaAllocFailed(p_sys))
+            {
+                msg_Warn(p_dec, "avcodec_receive_frame failed after VA surface allocation failure, flushing");
+                RecoverVaAllocFailure(p_sys);
+            }
             else if (ret == AVERROR(ENOMEM) || ret == AVERROR(EINVAL))
             {
                 msg_Err(p_dec, "avcodec_receive_frame critical error");
@@ -1899,6 +1937,11 @@ static int lavc_va_GetFrame(struct AVCodecContext *ctx, AVFrame *frame, int flag
     if(!FrameCanStoreInfo(frame))
         return -1;
 
+    /* The codec is about to be flushed: don't let every thread wait for the
+     * timeout in turn. */
+    if (HasVaAllocFailed(p_sys))
+        return -1;
+
     picture_t *pic;
     pic = decoder_NewPicture(dec);
     if (pic == NULL)
@@ -1908,7 +1951,7 @@ static int lavc_va_GetFrame(struct AVCodecContext *ctx, AVFrame *frame, int flag
     if (vlc_va_Get(va, pic, ctx, frame))
     {
         msg_Err(dec, "hardware acceleration picture allocation failed");
-        atomic_fetch_add_explicit(&p_sys->va_alloc_failed, 1, memory_order_relaxed);
+        atomic_store_explicit(&p_sys->va_alloc_failed, true, memory_order_relaxed);
         picture_Release(pic);
         return -1;
     }
