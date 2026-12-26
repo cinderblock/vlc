@@ -644,6 +644,16 @@ static void MainLoopStatistics( input_thread_t *p_input )
     }
 }
 
+/* How often to check that a blocked demux doesn't starve the output */
+#define STALL_CHECK_PERIOD VLC_TICK_FROM_MS(50)
+
+static void CheckStall( void *data )
+{
+    input_thread_t *p_input = data;
+
+    es_out_CheckStall( input_priv(p_input)->p_es_out );
+}
+
 /**
  * MainLoop
  * The main input loop.
@@ -657,6 +667,14 @@ static void MainLoop( input_thread_t *p_input, bool b_interactive )
 
     if( b_interactive && var_InheritBool( p_input, "start-paused" ) )
         ControlPause(p_input, vlc_tick_now(), true);
+
+    /* The demux blocks this thread while it waits for data */
+    vlc_timer_t stall_timer;
+    const bool has_stall_timer = b_interactive
+        && vlc_timer_create( &stall_timer, CheckStall, p_input ) == 0;
+    if( has_stall_timer )
+        vlc_timer_schedule( stall_timer, false, STALL_CHECK_PERIOD,
+                            STALL_CHECK_PERIOD );
 
     bool eof_signaled = false;
     bool eof_fading = false;
@@ -801,6 +819,9 @@ static void MainLoop( input_thread_t *p_input, bool b_interactive )
             }
         }
     }
+
+    if( has_stall_timer )
+        vlc_timer_destroy( stall_timer );
 }
 
 static int InitSout( input_thread_t * p_input )

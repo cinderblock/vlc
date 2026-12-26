@@ -222,6 +222,7 @@ typedef struct
     /* */
     bool        b_paused;
     bool        b_rebuffering;
+    bool        b_stalled; /* rebuffering because the demux is stalled */
     es_out_id_t *p_next_frame_es;
     vlc_tick_t  i_pause_date;
 
@@ -1547,6 +1548,63 @@ static vlc_tick_t EsOutGetBuffering(es_out_sys_t *p_sys)
     if( i_delay < 0 )
         return 0;
     return i_delay;
+}
+
+/* Stream duration to buffer after a stall before resuming the output, so that
+ * a slow source causes a few long pauses instead of many short ones. */
+#define STALL_RESUME_DURATION VLC_TICK_FROM_SEC(3)
+
+/**
+ * Pause the output when the buffered data is about to run out
+ *
+ * When a source that can be paced stalls, the next PCR would be too late and the
+ * decoders would be flushed to rebuffer. This would lose the buffered data and
+ * the reference frames needed to decode what follows. Pausing the output before
+ * running out of data keeps everything in place.
+ */
+static void EsOutCheckStall(es_out_sys_t *p_sys, vlc_tick_t i_date)
+{
+    const input_thread_private_t *priv = input_priv(p_sys->p_input);
+    vlc_tick_t i_stream_duration, i_system_duration;
+
+    if( p_sys->b_buffering || EsOutIsPaused(p_sys) || p_sys->b_draining
+     || p_sys->p_next_frame_es != NULL || p_sys->p_pgrm == NULL
+     || priv->p_sout != NULL || priv->b_low_delay
+     || !input_CanPaceControl(p_sys->p_input)
+     || input_clock_GetBufferingDuration(p_sys->p_pgrm->p_input_clock,
+                                         &i_stream_duration, &i_system_duration) )
+        return;
+
+    const vlc_tick_t i_buffered = EsOutGetBuffering(p_sys);
+    const vlc_tick_t i_delay = p_sys->i_pts_delay + p_sys->i_pts_jitter
+                             + p_sys->i_tracks_pts_delay;
+    if( i_buffered >= i_delay / 3 )
+        return;
+
+    msg_Warn( p_sys->p_input, "input stalled, pausing the output (%d ms left)",
+              (int)MS_FROM_VLC_TICK(i_buffered) );
+    p_sys->b_stalled = true;
+    EsOutChangeRebuffer(p_sys, true, i_date);
+}
+
+/**
+ * Check if there is still not enough data to resume the output after a stall
+ */
+static bool EsOutIsStalled(es_out_sys_t *p_sys)
+{
+    /* A seek flushed everything, or no more data will come */
+    if( !p_sys->b_stalled || p_sys->b_buffering || p_sys->b_draining )
+        return false;
+
+    const vlc_tick_t i_resume =
+        __MAX( p_sys->i_pts_delay + p_sys->i_pts_jitter
+             + p_sys->i_tracks_pts_delay, STALL_RESUME_DURATION );
+    const vlc_tick_t i_buffered = EsOutGetBuffering(p_sys);
+    if( i_buffered >= i_resume )
+        return false;
+
+    input_SendEventCache( p_sys->p_input, i_buffered / (double) i_resume );
+    return true;
 }
 
 static void EsOutSendEsEvent(es_out_sys_t *p_sys, es_out_id_t *es, int action,
@@ -4249,7 +4307,20 @@ static int EsOutVaPrivControlLocked(es_out_sys_t *p_sys, input_source_t *source,
         const bool b_rebuffering = (bool)va_arg( args, int );
         const vlc_tick_t i_date = va_arg( args, vlc_tick_t );
 
+        if( !b_rebuffering )
+        {
+            if( EsOutIsStalled(p_sys) )
+                return VLC_SUCCESS;
+            if( p_sys->b_stalled )
+                msg_Dbg( p_sys->p_input, "resuming the output after a stall" );
+            p_sys->b_stalled = false;
+        }
         EsOutChangeRebuffer(p_sys, b_rebuffering, i_date);
+        return VLC_SUCCESS;
+    }
+    case ES_OUT_PRIV_CHECK_STALL:
+    {
+        EsOutCheckStall(p_sys, va_arg( args, vlc_tick_t ));
         return VLC_SUCCESS;
     }
     case ES_OUT_PRIV_SET_RATE:
@@ -4358,6 +4429,12 @@ static int EsOutVaPrivControlLocked(es_out_sys_t *p_sys, input_source_t *source,
     }
     case ES_OUT_PRIV_SET_EOS:
     {
+        /* No more data will come, play what is left */
+        if( p_sys->b_stalled )
+        {
+            p_sys->b_stalled = false;
+            EsOutChangeRebuffer(p_sys, false, vlc_tick_now());
+        }
         EsOutDrain(p_sys);
         return VLC_SUCCESS;
     }
@@ -4509,6 +4586,7 @@ input_EsOutNew(input_thread_t *p_input, input_source_t *main_source, float rate,
     p_sys->rate = rate;
     p_sys->b_paused = false;
     p_sys->b_rebuffering = false;
+    p_sys->b_stalled = false;
 
     p_sys->b_buffering = true;
     p_sys->i_video_fade_in =

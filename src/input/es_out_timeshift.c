@@ -807,6 +807,10 @@ static int PrivControlLocked(struct vlc_input_es_out *p_tsout,
                                      ES_OUT_PRIV_SET_REBUFFER_STATE,
                                      b_rebuffering, i_date);
     }
+    case ES_OUT_PRIV_CHECK_STALL:
+        if (p_sys->b_delayed)
+            return VLC_SUCCESS;
+        return es_out_in_vaPrivControl(p_sys->p_out, in, i_query, args);
     case ES_OUT_PRIV_SET_RATE:
     {
         const float src_rate = va_arg( args, double );

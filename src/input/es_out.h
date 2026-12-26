@@ -82,6 +82,9 @@ enum es_out_query_private_e
     /* Set transient demux rebuffering state */
     ES_OUT_PRIV_SET_REBUFFER_STATE,                 /* arg1=bool b_rebuffering arg2=vlc_tick_t res=cannot fail */
 
+    /* Rebuffer if the demux is stalled and the buffered data is running out */
+    ES_OUT_PRIV_CHECK_STALL,                        /* arg1=vlc_tick_t res=cannot fail */
+
     /* Set rate */
     ES_OUT_PRIV_SET_RATE,                           /* arg1=double source_rate arg2=double rate res=can fail */
 
@@ -272,6 +275,13 @@ static inline void
 es_out_SetRebufferState(struct vlc_input_es_out *out, bool b_rebuffering)
 {
     int i_ret = es_out_PrivControl(out, ES_OUT_PRIV_SET_REBUFFER_STATE, b_rebuffering, vlc_tick_now());
+    assert( !i_ret );
+}
+
+static inline void
+es_out_CheckStall(struct vlc_input_es_out *out)
+{
+    int i_ret = es_out_PrivControl(out, ES_OUT_PRIV_CHECK_STALL, vlc_tick_now());
     assert( !i_ret );
 }
 
