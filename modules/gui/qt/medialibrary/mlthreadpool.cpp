@@ -116,14 +116,14 @@ void ThreadRunner::processQueueLocked(const QString& queueName)
 
     auto taskId = m_taskId++;
     struct Ctx{};
-    auto runnable = new RunOnThreadRunner<Ctx>(taskId, this,
+    auto runnable = new RunOnThreadRunner<Ctx>(this, taskId, this,
         [this, queueName](Ctx&){
             QRunnable* task = getNextTaskFromQueue(queueName);
             if (!task)
             {
                 return;
             }
-            // once run() has emitted done(), the task may be deleted at any time
+            // once run() has called postTaskDone(), the task may be deleted at any time
             // by the thread runner's thread, unless it is auto-deleted
             const bool autoDelete = task->autoDelete();
             task->run();
@@ -139,7 +139,6 @@ void ThreadRunner::processQueueLocked(const QString& queueName)
              QMutexLocker lock(&m_serialTaskLock);
              processQueueLocked(queueName);
         });
-    connect(runnable, &RunOnThreadBaseRunner::done, this, &ThreadRunner::runOnThreadDone);
     m_runningTasks.insert(taskId, runnable);
     m_objectTasks.insert(this, taskId);
 
@@ -153,7 +152,6 @@ void ThreadRunner::destroy()
     //try to cancel as many tasks as possible
     for (auto taskIt = m_objectTasks.begin(); taskIt != m_objectTasks.end(); /**/)
     {
-        const QObject* object = taskIt.key();
         quint64 key = taskIt.value();
         auto task = m_runningTasks.value(key, nullptr);
         if (tryTake(task))
@@ -161,8 +159,6 @@ void ThreadRunner::destroy()
             delete task;
             m_runningTasks.remove(key);
             taskIt = m_objectTasks.erase(taskIt);
-            if (m_objectTasks.count(object) == 0)
-                disconnect(object, &QObject::destroyed, this, &ThreadRunner::runOnThreadTargetDestroyed);
         }
         else
             ++taskIt;
@@ -188,8 +184,15 @@ void ThreadRunner::cancelTask(const QObject* object, quint64 taskId)
         delete task;
     m_runningTasks.remove(taskId);
     m_objectTasks.remove(object, taskId);
-    if (m_objectTasks.count(object) == 0)
-        disconnect(object, &QObject::destroyed, this, &ThreadRunner::runOnThreadTargetDestroyed);
+}
+
+void ThreadRunner::postTaskDone(RunOnThreadBaseRunner* runner, quint64 taskId, const QObject* object, int status)
+{
+    // Don't use a signal of the runner here: the runner may be deleted by the
+    // thread of the ThreadRunner while the signal is still being emitted.
+    QMetaObject::invokeMethod(this, [this, runner, taskId, object, status]() {
+        runOnThreadDone(runner, taskId, object, status);
+    }, Qt::QueuedConnection);
 }
 
 void ThreadRunner::runOnThreadDone(RunOnThreadBaseRunner* runner, quint64 target, const QObject* object, int status)
@@ -201,10 +204,25 @@ void ThreadRunner::runOnThreadDone(RunOnThreadBaseRunner* runner, quint64 target
         return;
     }
 
+    // The object is still registered, so if its thread is destroying it, that thread is waiting
+    // for m_lock in runOnThreadTargetDestroyed(): the object is valid until it is unregistered
+    // and m_lock is released. Events posted to an object being destroyed are discarded.
+    const bool sameThread = object->thread() == this->thread();
+    if (!m_shuttingDown && status == ML_TASK_STATUS_SUCCEED && !sameThread)
+    {
+        //run the callback in the object thread
+        QMetaObject::invokeMethod(
+            const_cast<QObject*>(object),
+            [runner](){
+                runner->runUICallback();
+                runner->deleteLater();
+            },
+            Qt::QueuedConnection
+        );
+    }
+
     m_runningTasks.remove(target);
     m_objectTasks.remove(object, target);
-    if (m_objectTasks.count(object) == 0)
-        disconnect(object, &QObject::destroyed, this, &ThreadRunner::runOnThreadTargetDestroyed);
 
     if (m_shuttingDown)
     {
@@ -214,25 +232,11 @@ void ThreadRunner::runOnThreadDone(RunOnThreadBaseRunner* runner, quint64 target
         return;
     }
 
-    if (status == ML_TASK_STATUS_SUCCEED)
+    if (status == ML_TASK_STATUS_SUCCEED && sameThread)
     {
-        if (object->thread() == this->thread())
-        {
-            locker.unlock();
-            runner->runUICallback();
-            runner->deleteLater();
-        }
-        else
-        {
-            //run the callback in the object thread
-            QMetaObject::invokeMethod(
-                const_cast<QObject*>(object),
-                [runner](){
-                    runner->runUICallback();
-                    runner->deleteLater();
-                }
-            );
-        }
+        locker.unlock();
+        runner->runUICallback();
+        runner->deleteLater();
     }
 }
 

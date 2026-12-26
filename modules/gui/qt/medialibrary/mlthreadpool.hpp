@@ -52,6 +52,14 @@ public:
                           std::function<void (quint64 taskId, Ctx&)> uiFun,
                           const char* queue = nullptr);
 
+    /**
+     * @brief postTaskDone notifies the thread of the ThreadRunner that a task has been run
+     *
+     * This may be called from any thread. @a runner may be deleted as soon as this
+     * is called, the caller must not access it afterwards.
+     */
+    void postTaskDone(RunOnThreadBaseRunner* runner, quint64 taskId, const QObject* object, int status);
+
 private slots:
     void runOnThreadDone(RunOnThreadBaseRunner* runner, quint64 target, const QObject* object, int status);
     void runOnThreadTargetDestroyed(QObject * object);
@@ -97,20 +105,20 @@ public:
     virtual ~RunOnThreadBaseRunner() = default;
     virtual void runUICallback() = 0;
     virtual void cancel() = 0;
-signals:
-    void done(RunOnThreadBaseRunner* runner, quint64 target, const QObject* object, int status);
 };
 
 template<typename Ctx>
 class RunOnThreadRunner : public RunOnThreadBaseRunner {
 public:
     RunOnThreadRunner(
+        ThreadRunner* threadRunner,
         quint64 taskId,
         const QObject* obj,
         std::function<void (Ctx&)> mlFun,
         std::function<void (quint64, Ctx&)> uiFun
         )
         : RunOnThreadBaseRunner()
+        , m_threadRunner(threadRunner)
         , m_taskId(taskId)
         , m_obj(obj)
         , m_mlFun(mlFun)
@@ -123,11 +131,11 @@ public:
     {
         if (m_canceled)
         {
-            emit done(this, m_taskId, m_obj, ThreadRunner::ML_TASK_STATUS_CANCELED);
+            m_threadRunner->postTaskDone(this, m_taskId, m_obj, ThreadRunner::ML_TASK_STATUS_CANCELED);
             return;
         }
         m_mlFun(m_ctx);
-        emit done(this, m_taskId, m_obj, ThreadRunner::ML_TASK_STATUS_SUCCEED);
+        m_threadRunner->postTaskDone(this, m_taskId, m_obj, ThreadRunner::ML_TASK_STATUS_SUCCEED);
     }
 
     //called from UI thread
@@ -141,6 +149,7 @@ public:
         m_canceled = true;
     }
 private:
+    ThreadRunner* const m_threadRunner;
     std::atomic_bool m_canceled {false};
     quint64 m_taskId;
     Ctx m_ctx; //default constructed
@@ -161,9 +170,11 @@ quint64 ThreadRunner::runOnThread(const QObject* obj,
         return 0;
 
     auto taskId = m_taskId++;
-    auto runnable = new RunOnThreadRunner<Ctx>(taskId, obj, mlFun, uiFun);
-    connect(runnable, &RunOnThreadBaseRunner::done, this, &ThreadRunner::runOnThreadDone);
-    connect(obj, &QObject::destroyed, this, &ThreadRunner::runOnThreadTargetDestroyed, Qt::DirectConnection);
+    auto runnable = new RunOnThreadRunner<Ctx>(this, taskId, obj, mlFun, uiFun);
+    // This is never disconnected: once the last task of the object is unregistered, the object
+    // may be destroyed at any time by its own thread, so it can't be safely accessed anymore.
+    connect(obj, &QObject::destroyed, this, &ThreadRunner::runOnThreadTargetDestroyed,
+            static_cast<Qt::ConnectionType>(Qt::DirectConnection | Qt::UniqueConnection));
     m_runningTasks.insert(taskId, runnable);
     m_objectTasks.insert(obj, taskId);
     start(runnable, queue);
