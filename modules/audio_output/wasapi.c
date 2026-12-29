@@ -237,10 +237,6 @@ static HRESULT Play(aout_stream_t *s, block_t *block, vlc_tick_t date)
     if (sys->first_pts == VLC_TICK_INVALID)
         sys->first_pts = block->i_pts;
 
-    if (sys->chans_to_reorder)
-        aout_ChannelReorder(block->p_buffer, block->i_buffer,
-                          sys->chans_to_reorder, sys->chans_table, sys->format);
-
     hr = IAudioClient_GetService(sys->client, &IID_IAudioRenderClient, &pv);
     if (FAILED(hr))
     {
@@ -273,6 +269,14 @@ static HRESULT Play(aout_stream_t *s, block_t *block, vlc_tick_t date)
         }
 
         const size_t copy = frames * sys->block_align;
+
+        /* Only reorder the frames written now: the rest of the block will go
+         * through here again when there is more space in the buffer. */
+        if (sys->chans_to_reorder)
+            aout_ChannelReorder(block->p_buffer,
+                                sys->s24s32 ? copy / 3 * 4 : copy,
+                                sys->chans_to_reorder, sys->chans_table,
+                                sys->format);
 
         if (!sys->s24s32)
         {
